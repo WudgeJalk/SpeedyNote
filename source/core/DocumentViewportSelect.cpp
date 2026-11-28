@@ -541,15 +541,19 @@ void DocumentViewport::spaceMoveItems(int from, int to, const std::function<bool
 void DocumentViewport::spaceSettlePages(int pageIndex, qreal dy)
 {
     bool structure = false;
-    int last = pageIndex;   // the last page of the chain
-    for (int i = pageIndex;; ++i) {
+    // A press on a page the tool made: what goes above its top returns to the
+    // page before, so the pass starts there.
+    const int start = spaceIsOverflowPage(pageIndex) ? pageIndex - 1 : pageIndex;
+    int last = start;   // the last page of the chain
+    for (int i = start;; ++i) {
         last = i;
         Page* page = m_document->page(i);
         if (!page) break;
         const qreal height = page->size.height();
         bool hasNext = spaceIsOverflowPage(i + 1);
         // The page made for this one is the same sheet going on: it moves too.
-        if (hasNext) spaceMoveItems(i + 1, i + 1, [](qreal) { return true; }, dy);
+        // (Not the pressed page: the gesture itself moved what is on it.)
+        if (hasNext && i + 1 > pageIndex) spaceMoveItems(i + 1, i + 1, [](qreal) { return true; }, dy);
         const auto below = [height](qreal y) { return y > height; };
         if (spaceHasItems(i, below)) {
             if (!hasNext) {
@@ -580,7 +584,7 @@ void DocumentViewport::spaceSettlePages(int pageIndex, qreal dy)
         spaceMoveItems(i + 1, i, [](qreal y) { return y < 0; }, height);
     }
     // An empty page that the tool made is removed, the last one first.
-    for (int i = last; i > pageIndex; --i) {
+    for (int i = last; i > start; --i) {
         Page* page = m_document->page(i);
         if (!page || !spaceIsOverflowPage(i) || !page->objects.empty()) continue;
         bool empty = true;
@@ -594,13 +598,19 @@ void DocumentViewport::spaceSettlePages(int pageIndex, qreal dy)
         snap.index = i;
         snap.pageJson = page->toJson();
         if (!m_document->removePage(i)) continue;
+        // The view must not point at the page that is gone (it can be the pressed one).
+        if (m_currentPageIndex == i) m_currentPageIndex = start;
+        else if (m_currentPageIndex > i) --m_currentPageIndex;
+        if (m_spacePage == i) m_spacePage = start;
+        else if (m_spacePage > i) --m_spacePage;
         action.deletedPages.append(snap);
-        action.focusPageIndex = pageIndex;
+        action.focusPageIndex = start;
         pushUndoAction(action);
         structure = true;
     }
     if (structure) {
         notifyDocumentStructureChanged();
+        emit currentPageChanged(m_currentPageIndex);
         emit pagesChangedBySpaceTool();
     }
     update();

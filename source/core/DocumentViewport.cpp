@@ -19008,7 +19008,10 @@ void DocumentViewport::undo()
     const int group = m_undoStack.isEmpty() ? 0 : m_undoStack.top().group;
     for (;;) {
         const int before = m_undoStack.size();
+        const int pages = m_document ? m_document->pageCount() : 0;
         undoStep();
+        // A step of a group can add or remove a page: the next step must see the new page list.
+        if (m_document && m_document->pageCount() != pages) invalidatePageLayoutCache();
         if (!group || m_undoStack.size() >= before || m_undoStack.isEmpty() || m_undoStack.top().group != group) break;
     }
 }
@@ -19018,7 +19021,10 @@ void DocumentViewport::redo()
     const int group = m_redoStack.isEmpty() ? 0 : m_redoStack.top().group;
     for (;;) {
         const int before = m_redoStack.size();
+        const int pages = m_document ? m_document->pageCount() : 0;
         redoStep();
+        // A step of a group can add or remove a page: the next step must see the new page list.
+        if (m_document && m_document->pageCount() != pages) invalidatePageLayoutCache();
         if (!group || m_redoStack.size() >= before || m_redoStack.isEmpty() || m_redoStack.top().group != group) break;
     }
 }

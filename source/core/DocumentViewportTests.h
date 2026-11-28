@@ -7847,6 +7847,21 @@ public:
         }
         vp.redo();
         if (doc->pageCount() != pagesBefore + 1 || linesOn(1) != 1) return fail("redo must make the page again");
+        // Pulled up from the new page itself (the pen takes the line where it is now).
+        {
+            const QPointF o1 = vp.pagePosition(1);
+            vp.armSpaceTool();
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o1 + QPointF(200, 10)));
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o1 + QPointF(200, -90)));
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o1 + QPointF(200, -90)));
+            now = centres();
+            if (doc->pageCount() != pagesBefore || now.size() != 2 || qAbs(now[1].y() - (pageHeight - 50)) > 0.01) {
+                printf("(%d pages, %d lines, %g) ", doc->pageCount(), int(now.size()), now.value(1).y());
+                return fail("a drag up on the new page must bring the line back to the page before");
+            }
+            vp.undo();   // back on the new page, for the next check
+            if (doc->pageCount() != pagesBefore + 1 || linesOn(1) != 1) return fail("undo must put the line on the new page again");
+        }
         // Pulled back up: the line returns and the empty page is removed.
         moveBy(-(pageHeight - 300));
         now = centres();
