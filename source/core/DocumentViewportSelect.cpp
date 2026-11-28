@@ -2,6 +2,7 @@
 // selects a line or a shape (whatever the tool), and the box the selection
 // menu sits next to.
 
+#include <functional>
 #include "DocumentViewport.h"
 #include "DrawingSettings.h"
 #include "../compat/qt_compat.h"
@@ -294,6 +295,7 @@ bool DocumentViewport::spacePress(const PointerEvent& pe)
         const QSizeF size = m_document->page(pe.pageHit.pageIndex)->size;
         m_lassoSelection.sourcePageIndex = pe.pageHit.pageIndex;
         m_spacePage = pe.pageHit.pageIndex;
+        m_spaceLayer = m_document->page(m_spacePage)->activeLayerIndex;
         // Wider and taller than the page: lines that hang over its edge count too.
         below = QRectF(-size.width(), pe.pageHit.pagePoint.y(), 3 * size.width(), 2 * size.height());
     }
@@ -382,6 +384,7 @@ bool DocumentViewport::spaceRelease(const PointerEvent& pe)
         }
         pushObjectMoveUndo(item.obj, old, m_spacePage, item.tile, to);
     }
+    if (!edgeless && m_spacePage >= 0 && !qFuzzyIsNull(dy)) spaceSettlePages(m_spacePage, dy);
     m_undoGroup = 0;
     if (!under.isEmpty()) {
         if (!edgeless) {
@@ -437,4 +440,168 @@ void DocumentViewport::renderSpaceGuide(QPainter& painter)
     painter.setPen(QPen(QColor(0, 120, 215, 178), 2));
     painter.drawLine(QPointF(0, m_spaceGuideY), QPointF(width(), m_spaceGuideY));
     painter.restore();
+}
+
+// ---------------------------------------------------------------------------
+// The space tool and the bottom of a page. What is pushed past the bottom goes
+// to a page made for it, right after; pulled back up, it returns, and the
+// page is removed once empty. Such pages form a chain: a move shifts them too.
+// ---------------------------------------------------------------------------
+
+bool DocumentViewport::spaceIsOverflowPage(int pageIndex) const
+{
+    return pageIndex >= 0 && pageIndex < m_document->pageCount()
+           && m_spaceOverflowPages.contains(m_document->pageUuidAt(pageIndex));
+}
+
+bool DocumentViewport::spaceHasItems(int pageIndex, const std::function<bool(qreal)>& pick) const
+{
+    Page* page = m_document->page(pageIndex);
+    if (!page) return false;
+    if (const VectorLayer* layer = page->layer(m_spaceLayer)) {
+        for (const VectorStroke& stroke : layer->strokes()) {
+            if (pick(stroke.boundingBox.center().y())) return true;
+        }
+    }
+    for (const auto& obj : page->objects) {
+        if (obj && !obj->locked && pick(obj->position.y() + obj->size.height() / 2)) return true;
+    }
+    return false;
+}
+
+void DocumentViewport::spaceMoveItems(int from, int to, const std::function<bool(qreal)>& pick, qreal shiftY)
+{
+    Page* src = m_document->page(from);
+    Page* dst = m_document->page(to);
+    if (!src || !dst) return;
+
+    // Lines: the same undo entry as a lasso move (removed here, added there).
+    UndoAction action;
+    action.type = UndoAction::TransformSelection;
+    action.layerIndex = m_spaceLayer;
+    QVector<VectorStroke> taken;
+    if (VectorLayer* layer = src->layer(m_spaceLayer)) {
+        QVector<VectorStroke>& all = layer->strokes();
+        for (int i = static_cast<int>(all.size()) - 1; i >= 0; --i) {
+            if (!pick(all[i].boundingBox.center().y())) continue;
+            UndoAction::StrokeSegment seg;
+            seg.pageIndex = from;
+            seg.stroke = all[i];
+            action.removedSegments.append(seg);
+            taken.prepend(all[i]);
+            all.removeAt(i);
+        }
+        if (!taken.isEmpty()) layer->invalidateStrokeCache();
+    }
+    if (!taken.isEmpty()) {
+        while (dst->layerCount() <= m_spaceLayer) dst->addLayer(QString("Layer %1").arg(dst->layerCount() + 1));
+        VectorLayer* dstLayer = dst->layer(m_spaceLayer);
+        for (VectorStroke stroke : taken) {
+            for (StrokePoint& pt : stroke.points) pt.pos.ry() += shiftY;
+            stroke.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            stroke.updateBoundingBox();
+            dstLayer->addStroke(stroke);
+            UndoAction::StrokeSegment seg;
+            seg.pageIndex = to;
+            seg.stroke = stroke;
+            action.addedSegments.append(seg);
+        }
+        dstLayer->invalidateStrokeCache();
+        pushUndoAction(action);
+    }
+
+    // Objects (pictures, text boxes, shapes), not the fixed ones.
+    QVector<InsertedObject*> objects;
+    for (const auto& obj : src->objects) {
+        if (obj && !obj->locked && pick(obj->position.y() + obj->size.height() / 2)) objects.append(obj.get());
+    }
+    for (InsertedObject* obj : objects) {
+        const QPointF old = obj->position;
+        if (from == to) {
+            obj->position.ry() += shiftY;
+            pushObjectMoveUndo(obj, old, from);
+            continue;
+        }
+        std::unique_ptr<InsertedObject> moved = src->extractObject(obj->id);
+        if (!moved) continue;
+        moved->position.ry() += shiftY;
+        dst->addObject(std::move(moved));   // the object itself does not move in memory
+        pushObjectMoveUndo(obj, old, to, {0, 0}, {0, 0}, from, to);
+    }
+    if (!taken.isEmpty() || !objects.isEmpty()) {
+        m_document->markPageDirty(from);
+        m_document->markPageDirty(to);
+        m_ocrDirtyPages.insert(from);
+        m_ocrDirtyPages.insert(to);
+        emit pageModified(from);
+        if (to != from) emit pageModified(to);
+    }
+}
+
+void DocumentViewport::spaceSettlePages(int pageIndex, qreal dy)
+{
+    bool structure = false;
+    int last = pageIndex;   // the last page of the chain
+    for (int i = pageIndex;; ++i) {
+        last = i;
+        Page* page = m_document->page(i);
+        if (!page) break;
+        const qreal height = page->size.height();
+        bool hasNext = spaceIsOverflowPage(i + 1);
+        // The page made for this one is the same sheet going on: it moves too.
+        if (hasNext) spaceMoveItems(i + 1, i + 1, [](qreal) { return true; }, dy);
+        const auto below = [height](qreal y) { return y > height; };
+        if (spaceHasItems(i, below)) {
+            if (!hasNext) {
+                Page* made = m_document->insertPage(i + 1);
+                if (!made) break;
+                page = m_document->page(i);
+                made->size = page->size;
+                m_document->setPageSize(i + 1, page->size);
+                if (page->backgroundType != Page::BackgroundType::PDF) {   // the same paper goes on
+                    made->backgroundType = page->backgroundType;
+                    made->paperId = page->paperId;
+                    made->backgroundColor = page->backgroundColor;
+                    made->gridColor = page->gridColor;
+                    made->gridSpacing = page->gridSpacing;
+                    made->lineSpacing = page->lineSpacing;
+                    if (!page->customImage.isEmpty()) {
+                        made->customImage = page->customImage;
+                        made->loadCustomBackground(m_document->bundlePath());
+                    }
+                }
+                m_spaceOverflowPages.insert(made->uuid);
+                pushPagesInsertedUndo(i + 1, 1);   // while it is empty: undo removes it after its lines went back
+                hasNext = structure = true;
+            }
+            spaceMoveItems(i, i + 1, below, -height);
+        }
+        if (!hasNext) break;
+        spaceMoveItems(i + 1, i, [](qreal y) { return y < 0; }, height);
+    }
+    // An empty page that the tool made is removed, the last one first.
+    for (int i = last; i > pageIndex; --i) {
+        Page* page = m_document->page(i);
+        if (!page || !spaceIsOverflowPage(i) || !page->objects.empty()) continue;
+        bool empty = true;
+        for (int l = 0; l < page->layerCount() && empty; ++l) {
+            if (page->layer(l) && !page->layer(l)->isEmpty()) empty = false;
+        }
+        if (!empty) continue;
+        UndoAction action;
+        action.type = UndoAction::PageDelete;
+        UndoAction::DeletedPageSnapshot snap;
+        snap.index = i;
+        snap.pageJson = page->toJson();
+        if (!m_document->removePage(i)) continue;
+        action.deletedPages.append(snap);
+        action.focusPageIndex = pageIndex;
+        pushUndoAction(action);
+        structure = true;
+    }
+    if (structure) {
+        notifyDocumentStructureChanged();
+        emit pagesChangedBySpaceTool();
+    }
+    update();
 }

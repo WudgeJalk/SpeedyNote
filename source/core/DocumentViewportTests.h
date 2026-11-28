@@ -7814,24 +7814,45 @@ public:
         now = centres();
         if (now.size() != 2 || qAbs(now[1].y() - before[1].y() - 50) > 0.01) return fail("undo must take back the last move");
 
-        // Far down, into the next page, then back up: the line is still on page 0.
-        doc->addPage();
-        vp.notifyDocumentStructureChanged();
+        // Pushed past the bottom: a page is made for it, and the line is there, not lost.
         const qreal pageHeight = doc->page(0)->size.height();
-        const int linesBefore = layer->strokeCount();
-        vp.armSpaceTool();
-        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o + QPointF(200, 200)));
-        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(200, 200 + pageHeight)));
-        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o + QPointF(200, 200 + pageHeight)));
-        if (layer->strokeCount() != linesBefore) return fail("a line pushed past the bottom must stay on its page");
-        vp.armSpaceTool();
-        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o + QPointF(200, 200)));
-        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(200, 200 - pageHeight)));
-        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o + QPointF(200, 200 - pageHeight)));
+        const int pagesBefore = doc->pageCount();
+        const auto moveBy = [&](qreal by) {
+            vp.armSpaceTool();
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o + QPointF(200, 200)));
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(200, 200 + by)));
+            vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o + QPointF(200, 200 + by)));
+        };
+        const auto linesOn = [&](int index) {
+            const Page* page = index < doc->pageCount() ? doc->page(index) : nullptr;
+            return page && page->activeLayer() ? page->activeLayer()->strokeCount() : -1;
+        };
+        const qreal lowBefore = centres()[1].y();   // 350
+        moveBy(pageHeight - 300);                   // the low line goes to pageHeight + 50
+        if (doc->pageCount() != pagesBefore + 1 || linesOn(0) != 1 || linesOn(1) != 1) {
+            printf("(%d pages, %d and %d lines) ", doc->pageCount(), linesOn(0), linesOn(1));
+            return fail("a line pushed past the bottom must go to a new page made for it");
+        }
+        if (qAbs(doc->page(1)->activeLayer()->strokes().first().boundingBox.center().y() - 50) > 0.01) {
+            return fail("on the new page the line must be as far from the top as it was past the bottom");
+        }
+        if (qAbs(pictures[0]->position.y() - (370 + pageHeight - 300 - pageHeight)) > 0.01
+            || doc->page(1)->objects.size() != 1) {
+            return fail("the picture pushed past the bottom must go to the new page too");
+        }
+        vp.undo();   // one step: the page is gone, the line is back
+        if (doc->pageCount() != pagesBefore || linesOn(0) != 2 || qAbs(centres()[1].y() - lowBefore) > 0.01) {
+            printf("(%d pages, %d lines) ", doc->pageCount(), linesOn(0));
+            return fail("one undo must remove the new page and bring the line back");
+        }
+        vp.redo();
+        if (doc->pageCount() != pagesBefore + 1 || linesOn(1) != 1) return fail("redo must make the page again");
+        // Pulled back up: the line returns and the empty page is removed.
+        moveBy(-(pageHeight - 300));
         now = centres();
-        if (now.size() != 2 || qAbs(now[1].y() - before[1].y() - 50) > 0.01) {
-            printf("(%g) ", now.value(1).y());
-            return fail("a drag up must bring back what was pushed past the bottom");
+        if (doc->pageCount() != pagesBefore || now.size() != 2 || qAbs(now[1].y() - lowBefore) > 0.01) {
+            printf("(%d pages, %d lines, %g) ", doc->pageCount(), int(now.size()), now.value(1).y());
+            return fail("a drag back up must bring the line back and remove the empty page");
         }
 
         drag(QPointF(100, 500), QPointF(300, 500));   // the pen is back

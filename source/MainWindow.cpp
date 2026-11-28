@@ -3096,6 +3096,9 @@ void MainWindow::connectViewportScrollSignals(DocumentViewport* viewport) {
     
     // Plan A2: React to undo/redo of a page delete (page structure changed).
     // Refresh the page panel, navigate to the focused page, and mark modified.
+    // The space tool made or removed a page: the Pages panel follows, the view stays where it is.
+    connect(viewport, &DocumentViewport::pagesChangedBySpaceTool, this, &MainWindow::onSpaceToolPages,
+            Qt::UniqueConnection);
     m_pageStructureUndoConn = connect(viewport, &DocumentViewport::pageStructureChangedByUndo,
                                       this, [this, viewport](int focusPageIndex) {
         if (!viewport) return;
@@ -10592,6 +10595,16 @@ void MainWindow::showAddPagesDialog()
     refreshDestinationAfterImport(vp, at);
     notifyPageStructureChanged(doc, at);
     updatePdfSourceUi(vp);
+    if (tabManager() && tabManager()->currentIndex() >= 0) {
+        tabManager()->markTabModified(tabManager()->currentIndex(), true);
+    }
+}
+
+void MainWindow::onSpaceToolPages()
+{
+    DocumentViewport *vp = qobject_cast<DocumentViewport *>(sender());
+    if (!vp || vp != currentViewport() || !vp->document()) return;
+    notifyPageStructureChanged(vp->document());
     if (tabManager() && tabManager()->currentIndex() >= 0) {
         tabManager()->markTabModified(tabManager()->currentIndex(), true);
     }

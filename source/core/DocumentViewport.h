@@ -2925,6 +2925,8 @@ signals:
      *
      * @param focusPageIndex Page index to scroll to after the change.
      */
+    /// The space tool added or removed a page (no scroll wanted).
+    void pagesChangedBySpaceTool();
     void pageStructureChangedByUndo(int focusPageIndex);
 
     /**
@@ -5350,6 +5352,19 @@ private:
     qreal m_spacePressY = 0;     ///< Viewport y of the press
     qreal m_spaceGuideY = -1;    ///< Viewport y of the guide line (-1: none yet)
     bool m_spaceCommit = false;  ///< applySelectionTransform(): the lines stay on their page
+    int m_spaceLayer = 0;        ///< The layer whose lines move
+    /// Pages the space tool made for what went past the bottom of the page
+    /// before (by uuid). shortcut: kept for this session only; after a restart
+    /// such a page is a page like any other.
+    QSet<QString> m_spaceOverflowPages;
+    bool spaceIsOverflowPage(int pageIndex) const;
+    /// True when a line of the layer or an object of @p pageIndex has its centre where @p pick says.
+    bool spaceHasItems(int pageIndex, const std::function<bool(qreal)>& pick) const;
+    /// Move those lines and objects by @p shiftY onto page @p to (undo entries in the open group).
+    void spaceMoveItems(int from, int to, const std::function<bool(qreal)>& pick, qreal shiftY);
+    /// After a move on @p pageIndex: what is past the bottom goes to a page made
+    /// for it, what comes back above its top returns, an empty such page is removed.
+    void spaceSettlePages(int pageIndex, qreal dy);
     /// The guide line follows the pen or the mouse while the tool is on.
     void spaceGuideTo(qreal viewportY);
     void renderSpaceGuide(QPainter& painter);
