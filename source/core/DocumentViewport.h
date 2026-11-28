@@ -5348,6 +5348,11 @@ private:
     int m_spacePage = -1;        ///< Page of the press (-1 on an endless note)
     QRectF m_spaceBelow;         ///< What starts in here moves (page units; document units on an endless note)
     qreal m_spacePressY = 0;     ///< Viewport y of the press
+    qreal m_spaceGuideY = -1;    ///< Viewport y of the guide line (-1: none yet)
+    bool m_spaceCommit = false;  ///< applySelectionTransform(): the lines stay on their page
+    /// The guide line follows the pen or the mouse while the tool is on.
+    void spaceGuideTo(qreal viewportY);
+    void renderSpaceGuide(QPainter& painter);
     bool spacePress(const PointerEvent& pe);
     bool spaceMove(const PointerEvent& pe);
     bool spaceRelease(const PointerEvent& pe);

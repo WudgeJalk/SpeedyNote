@@ -3834,6 +3834,7 @@ void DocumentViewport::mousePressEvent(QMouseEvent* event)
 
 void DocumentViewport::mouseMoveEvent(QMouseEvent* event)
 {
+    if (m_spaceArmed) spaceGuideTo(SN_MOUSE_POS(event).y());
     // Middle mouse pan (independent of tool system)
     if (m_isMiddleMousePanning && (event->buttons() & Qt::MiddleButton)) {
         QPointF delta = SN_MOUSE_POS(event) - m_middleMouseLastPos;
@@ -4579,6 +4580,7 @@ void DocumentViewport::leaveEvent(QEvent* event)
 
 void DocumentViewport::tabletEvent(QTabletEvent* event)
 {
+    if (m_spaceArmed) spaceGuideTo(mapFromGlobal(SN_TABLET_GLOBAL_POSF(event).toPoint()).y());
     // A mouse press whose release never arrived leaves an armed off-page pan
     // behind, and the mouse-gesture guard further down would then swallow every
     // pen event for the rest of the session. Only a pan that has started
@@ -14219,7 +14221,9 @@ void DocumentViewport::applySelectionTransform()
 
             // Determine destination page by stroke centre in document coords
             QPointF docCenter = srcOrigin + transformedStroke.boundingBox.center();
-            int destPage = pageAtPoint(docCenter);
+            // The space tool keeps every line on its page: a line that went to
+            // the next page could not be brought back up with the same press.
+            int destPage = m_spaceCommit ? srcPage : pageAtPoint(docCenter);
             if (destPage < 0) {
                 // Landed in page gap -- snap to nearest page
                 qreal minDist = std::numeric_limits<qreal>::max();

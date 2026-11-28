@@ -274,6 +274,7 @@ QPointF DocumentViewport::gestureMap(const QPointF& p) const
 
 void DocumentViewport::renderRuler(QPainter& painter, const QRect& dirtyRect)
 {
+    renderSpaceGuide(painter);   // drawn in the same paint paths as the ruler
     if (!m_rulerVisible || m_grabbingFrame) return;
     const QPointF centre = gestureMap(documentToViewport(m_ruler.centre));
     if (!m_ruler.viewBounds(centre).intersects(dirtyRect)) return;

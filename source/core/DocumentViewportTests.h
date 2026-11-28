@@ -7814,6 +7814,26 @@ public:
         now = centres();
         if (now.size() != 2 || qAbs(now[1].y() - before[1].y() - 50) > 0.01) return fail("undo must take back the last move");
 
+        // Far down, into the next page, then back up: the line is still on page 0.
+        doc->addPage();
+        vp.notifyDocumentStructureChanged();
+        const qreal pageHeight = doc->page(0)->size.height();
+        const int linesBefore = layer->strokeCount();
+        vp.armSpaceTool();
+        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o + QPointF(200, 200)));
+        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(200, 200 + pageHeight)));
+        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o + QPointF(200, 200 + pageHeight)));
+        if (layer->strokeCount() != linesBefore) return fail("a line pushed past the bottom must stay on its page");
+        vp.armSpaceTool();
+        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Press, o + QPointF(200, 200)));
+        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Move, o + QPointF(200, 200 - pageHeight)));
+        vp.handlePointerEvent(eraserEventAt(vp, PointerEvent::Release, o + QPointF(200, 200 - pageHeight)));
+        now = centres();
+        if (now.size() != 2 || qAbs(now[1].y() - before[1].y() - 50) > 0.01) {
+            printf("(%g) ", now.value(1).y());
+            return fail("a drag up must bring back what was pushed past the bottom");
+        }
+
         drag(QPointF(100, 500), QPointF(300, 500));   // the pen is back
         if (layer->strokeCount() != 3) return fail("after the move the pen must write again");
         printf("PASSED\n");

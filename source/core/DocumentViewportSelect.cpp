@@ -262,6 +262,8 @@ void DocumentViewport::trackSelectionMenuAnchor()
 void DocumentViewport::armSpaceTool()
 {
     m_spaceArmed = true;
+    m_spaceGuideY = -1;
+    setMouseTracking(true);   // the guide line follows the mouse without a button
     setCursor(Qt::SizeVerCursor);
 }
 
@@ -276,6 +278,7 @@ bool DocumentViewport::spacePress(const PointerEvent& pe)
     QRectF below;
     m_spacePage = -1;
     m_spacePressY = pe.viewportPos.y();
+    spaceGuideTo(m_spacePressY);
     if (m_document->isEdgeless()) {
         // shortcut: only the columns in view move, down to the last tile that
         // exists; take every column if users ask.
@@ -313,6 +316,7 @@ bool DocumentViewport::spacePress(const PointerEvent& pe)
 bool DocumentViewport::spaceMove(const PointerEvent& pe)
 {
     if (!m_spaceDrag) return false;
+    spaceGuideTo(pe.viewportPos.y());
     if (m_isTransformingSelection) {
         updateSelectionTransform(QPointF(m_transformStartPos.x(), pe.viewportPos.y()));   // up and down only
     }
@@ -325,8 +329,11 @@ bool DocumentViewport::spaceRelease(const PointerEvent& pe)
     if (m_isTransformingSelection) finalizeSelectionTransform();
     m_spaceDrag = false;
     m_undoGroup = ++m_lastUndoGroup;   // the lines and the pictures: one undo step
+    m_spaceCommit = true;
     if (m_lassoSelection.hasTransform()) applySelectionTransform();   // commits and lets go
     else if (m_lassoSelection.isValid()) clearLassoSelection();
+    m_spaceCommit = false;
+    m_spaceGuideY = -1;
 
     // Pictures, text boxes and shapes that start under the press move too.
     // shortcut: they jump when the pen lifts (the lines move live); move them
@@ -409,4 +416,25 @@ void DocumentViewport::pushPagesInsertedUndo(int first, int count, bool replaceI
     }
     action.focusPageIndex = qBound(0, first, m_document->pageCount() - 1);
     pushUndoAction(action);
+}
+
+void DocumentViewport::spaceGuideTo(qreal viewportY)
+{
+    if (qFuzzyCompare(viewportY + 1.0, m_spaceGuideY + 1.0)) return;
+    // Only the two thin bands of the old and the new line are painted again.
+    for (qreal y : {m_spaceGuideY, viewportY}) {
+        if (y >= 0) update(QRect(0, qRound(y) - 3, width(), 6));
+    }
+    m_spaceGuideY = viewportY;
+}
+
+void DocumentViewport::renderSpaceGuide(QPainter& painter)
+{
+    if ((!m_spaceArmed && !m_spaceDrag) || m_spaceGuideY < 0 || m_grabbingFrame) return;
+    // What is under this line moves. 70 % opaque: the ink under it stays readable.
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    painter.setPen(QPen(QColor(0, 120, 215, 178), 2));
+    painter.drawLine(QPointF(0, m_spaceGuideY), QPointF(width(), m_spaceGuideY));
+    painter.restore();
 }
