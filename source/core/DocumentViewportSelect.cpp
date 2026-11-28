@@ -390,3 +390,23 @@ bool DocumentViewport::spaceRelease(const PointerEvent& pe)
     update();
     return true;
 }
+
+void DocumentViewport::pushPagesInsertedUndo(int first, int count, bool replaceImportStep)
+{
+    if (!m_document || count <= 0) return;
+    if (replaceImportStep && !m_undoStack.isEmpty() && m_undoStack.top().type == UndoAction::PageInsert) {
+        m_undoStack.pop();
+    }
+    UndoAction action;
+    action.type = UndoAction::PageInsert;
+    for (int i = first; i < first + count; ++i) {
+        const Page* page = m_document->page(i);
+        if (!page) continue;
+        UndoAction::DeletedPageSnapshot snap;
+        snap.index = i;
+        snap.pageJson = page->toJson();
+        action.deletedPages.append(snap);
+    }
+    action.focusPageIndex = qBound(0, first, m_document->pageCount() - 1);
+    pushUndoAction(action);
+}

@@ -7820,6 +7820,40 @@ public:
         return true;
     }
 
+    /// Pages put in by the Add pages window: one undo takes them away, redo brings them back.
+    static bool testPagesInsertedUndo()
+    {
+        printf("  testPagesInsertedUndo... ");
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+        auto doc = Document::createNew("Pages");
+        doc->addPage();
+        DocumentViewport vp;
+        eraserTestSetupPaged(vp, doc.get(), 1000, 800, 1.0);
+        const int before = doc->pageCount();
+        const QString first = doc->pageUuidAt(0);
+        const QString last = doc->pageUuidAt(before - 1);
+        Page* a = doc->insertPage(1);
+        Page* b = doc->insertPage(2);
+        if (!a || !b) return fail("two pages must go in");
+        a->paperId = QStringLiteral("cornell");
+        const QString newUuid = a->uuid;
+        vp.pushPagesInsertedUndo(1, 2);
+        vp.undo();
+        if (doc->pageCount() != before || doc->pageUuidAt(0) != first || doc->pageUuidAt(before - 1) != last) {
+            return fail("one undo must take both new pages away and keep the others");
+        }
+        vp.redo();
+        if (doc->pageCount() != before + 2 || doc->pageUuidAt(1) != newUuid
+            || !doc->page(1) || doc->page(1)->paperId != QStringLiteral("cornell")) {
+            return fail("redo must bring the pages back, with their paper");
+        }
+        printf("PASSED\n");
+        return true;
+    }
+
     static bool testRuler()
     {
         printf("  testRuler... ");
@@ -8463,6 +8497,7 @@ public:
         runTest(testFingerTapSelects, "testFingerTapSelects");
         runTest(testLaserPointer, "testLaserPointer");
         runTest(testRuler, "testRuler");
+        runTest(testPagesInsertedUndo, "testPagesInsertedUndo");
         runTest(testSpaceTool, "testSpaceTool");
         runTest(testCleanedStrokesAndHandArrow, "testCleanedStrokesAndHandArrow");
         runTest(testEraserGestureRobustness, "testEraserGestureRobustness");

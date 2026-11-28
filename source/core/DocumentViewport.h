@@ -1002,6 +1002,14 @@ public:
      * @return True if at least one page was imported.
      */
     bool importPagesWithUndo(Document* srcDoc, const QStringList& srcPageUuids, int destIndex);
+    /**
+     * @brief One undo step for @p count pages just put in at @p first (the Add pages window).
+     *
+     * Undo removes them, redo brings them back as they are now. With
+     * @p replaceImportStep the step that importPagesWithUndo() pushed is taken
+     * away first: its pages are in this range, at other places than it knows.
+     */
+    void pushPagesInsertedUndo(int first, int count, bool replaceImportStep = false);
     
     // ===== Object Undo Helpers =====
     

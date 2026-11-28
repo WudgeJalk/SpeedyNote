@@ -10564,6 +10564,7 @@ void MainWindow::showAddPagesDialog()
     if (!c.fromPdf) {
         vp->clearUndoStacksFrom(at);   // the pages after shift: their undo steps would hit the wrong page
         for (int i = 0; i < c.count; ++i) addNotePage(at + i, at + i + 1);
+        vp->pushPagesInsertedUndo(at, c.count);   // Ctrl+Z takes the new pages away
     } else {
         std::unique_ptr<Document> source =
             Document::createForPdf(QFileInfo(c.pdfPath).completeBaseName(), c.pdfPath);
@@ -10583,7 +10584,8 @@ void MainWindow::showAddPagesDialog()
             const auto places = AddPagesDialog::notePlaces(at, static_cast<int>(uuids.size()),
                                                            c.pdfGroup, c.notesBetween);
             for (const QPair<int, int> &place : places) addNotePage(place.first, place.second);
-            vp->clearUndoStacksFrom(at);   // the import's undo step no longer knows where its pages are
+            // The PDF pages and the note pages between them: one block, one undo step.
+            vp->pushPagesInsertedUndo(at, static_cast<int>(uuids.size() + places.size()), true);
         }
     }
 
