@@ -1075,7 +1075,8 @@ ArrowMatch detectArrowHead(const QVector<QPointF>& shaft, const QVector<QPointF>
             const bool aNear = QPointF::dotProduct(a, a) <= QPointF::dotProduct(b, b);
             const QPointF nearEnd = aNear ? a : b;
             const QPointF farEnd = aNear ? b : a;
-            if (size > 0.2 * shaftLength || std::hypot(nearEnd.x(), nearEnd.y()) > 0.25 * size + slack
+            // (Up to a third of the line: the user's barbs are long, picture of 2026-11-29.)
+            if (size > 0.35 * shaftLength || std::hypot(nearEnd.x(), nearEnd.y()) > 0.25 * size + slack
                 || qMax(left, right) < qMax(1.5 * width, 0.12 * size)
                 || QPointF::dotProduct(farEnd, back) < 0.3 * std::hypot(farEnd.x(), farEnd.y())) {
                 continue;
@@ -1111,7 +1112,9 @@ ArrowMatch splitOneStrokeArrow(const QVector<QPointF>& raw, qreal width, qreal p
     // A quick hand rounds the turn back into a small U, a few line widths
     // round: look across twice that too (at most a tenth of the stroke), where
     // the U is a turn again.
-    const int wide = qBound(k, static_cast<int>(std::ceil((8.0 * width + 8.0 * px) / step)), 12);
+    // The size of that U comes from the hand, not from the pen: a thin pen
+    // rounds as wide as a thick one, so the look is 30 screen pixels at least.
+    const int wide = qBound(k, static_cast<int>(std::ceil(qMax(8.0 * width + 8.0 * px, 30.0 * px) / step)), 12);
     int first = -1;   // the first sharp turn back: the tip, or the stroke is no arrow
     for (int i = k; i + k < p.size(); ++i) {
         if (first >= 0 && i > first + wide) {

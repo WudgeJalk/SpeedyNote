@@ -888,6 +888,23 @@ private:
         if (split(p, &arrow) != 2 || arrow != StrokeStyle::Filled) {
             return fail("a line ending in a closed triangle must make a filled arrow");
         }
+        // The same with a thin pen (the user's picture of 2026-11-29): the U is as wide as before.
+        {
+            QVector<QPointF> thin = line;
+            for (int a = -75; a <= 105; a += 20) {
+                thin << QPointF(300, 247) + 7.0 * QPointF(std::cos(qDegreesToRadians(qreal(a))), std::sin(qDegreesToRadians(qreal(a))));
+            }
+            thin << QPointF(250, 261);
+            if (ShapeCleaner::splitOneStrokeArrow(thin, 0.5, 1.0, nullptr).arrow != StrokeStyle::Open) {
+                return fail("a thin line with a rounded turn back must be an arrow too");
+            }
+        }
+        // A long barb, a third of the line.
+        p = line;
+        p << QPointF(205, 268);
+        if (split(p) != 2) {
+            return fail("a line with one long barb back must be an arrow");
+        }
         // A cane: a wide round hook and a short tail is no head.
         p = {{0, 300}, {0, 150}, {0, 0}};
         for (int a = 180; a <= 360; a += 20) {
