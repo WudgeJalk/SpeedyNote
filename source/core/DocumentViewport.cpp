@@ -174,9 +174,14 @@ static QThreadStorage<ThreadPdfCache> s_threadPdfCache;
 
 // ===== Constructor & Destructor =====
 
+QVector<DocumentViewport*> DocumentViewport::s_allViews;
+
 DocumentViewport::DocumentViewport(QWidget* parent)
     : QWidget(parent)
 {
+    s_allViews.append(this);
+    connect(this, &DocumentViewport::documentModified, this, [this]() { notifySiblings(false); });
+
     // Enable mouse tracking for hover effects (future)
     setMouseTracking(true);
     
@@ -326,6 +331,7 @@ DocumentViewport::DocumentViewport(QWidget* parent)
 
 DocumentViewport::~DocumentViewport()
 {
+    s_allViews.removeOne(this);
     closeTextBoxFormatPopups(true);
     closeLinkObjectBarPopups(true);
     finishTextBoxFormatInteraction(true);
@@ -855,8 +861,53 @@ void DocumentViewport::recenterHorizontally()
 
 // ===== Document Change Notifications =====
 
+bool DocumentViewport::hasSiblingView() const
+{
+    if (!m_document) return false;
+    for (const DocumentViewport* view : s_allViews) {
+        if (view != this && view->m_document == m_document) return true;
+    }
+    return false;
+}
+
+void DocumentViewport::notifySiblings(bool structureChanged)
+{
+    if (!m_document) return;
+    // A sibling that commits its text edit answers back: that answer only repaints.
+    static bool notifying = false;
+    const bool nested = notifying;
+    notifying = true;
+    for (DocumentViewport* view : s_allViews) {
+        if (view == this || view->m_document != m_document) continue;
+        if (nested) view->update();
+        else view->onSiblingChanged(structureChanged);
+    }
+    notifying = nested;
+}
+
+void DocumentViewport::onSiblingChanged(bool structureChanged)
+{
+    // The other view can delete an object or a page that this view points at.
+    deselectAllObjects();
+    m_hoveredObject = nullptr;
+    clearTextBoxCache();
+    clearLinkCache();
+    invalidateOcrBlockCache();
+
+    if (structureChanged || m_pageYCache.size() != m_document->pageCount()) {
+        // Page numbers moved: the undo steps of this view point at the wrong pages.
+        clearUndoStacksFrom(0);
+        invalidatePageLayoutCache();
+        syncAddPageButton();
+        emitScrollFractions();
+    }
+    update();
+}
+
 void DocumentViewport::notifyDocumentStructureChanged()
 {
+    notifySiblings(true);
+
     // Invalidate layout cache - page count or sizes changed
     invalidatePageLayoutCache();
     
@@ -5983,7 +6034,10 @@ void DocumentViewport::preloadStrokeCaches()
     
     // PERF FIX: Only check pages that are actually loaded to avoid O(n) iterations
     // For documents with 3600 pages, iterating through all of them on every scroll is slow
-            if (lazyLoadingEnabled) {
+    if (hasSiblingView()) {
+        // shortcut: a note open in two tabs keeps each loaded page in memory (the
+        // other view can point at it), upgrade if such notes use too much memory.
+    } else if (lazyLoadingEnabled) {
         // Get list of currently loaded page indices and evict those outside keep range
         QVector<int> loadedIndices = m_document->loadedPageIndices();
         for (int i : loadedIndices) {
@@ -6066,6 +6120,10 @@ void DocumentViewport::evictDistantTiles()
 {
     // Only applies to edgeless mode with lazy loading
     if (!m_document || !m_document->isEdgeless() || !m_document->isLazyLoadEnabled()) {
+        return;
+    }
+    // shortcut: same as for pages, a note open in two tabs keeps its tiles.
+    if (hasSiblingView()) {
         return;
     }
     

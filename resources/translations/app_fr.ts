@@ -6248,6 +6248,11 @@ et sélectionnez « Ajouter aux favoris » pour l&apos;ajouter ici.</translation
         <translation>Diviser</translation>
     </message>
     <message>
+        <location filename="../../source/ui/TabBar.cpp" line="207"/>
+        <source>Open Again Side by Side</source>
+        <translation>Ouvrir à nouveau côte à côte</translation>
+    </message>
+    <message>
         <location filename="../../source/ui/TabBar.cpp" line="209"/>
         <source>Merge All to Left</source>
         <translation>Tout fusionner à gauche</translation>

@@ -552,7 +552,7 @@ private:
      *
      * Most MainWindow code that used m_tabManager now uses this instead.
      * For operations that span both panes (iteration, search), use
-     * m_splitViewManager->forEachTabManager() or leftTabManager()/rightTabManager().
+     * m_splitViewManager->forEachTabManager() or tabManager(pane).
      */
     inline TabManager* tabManager() const;
 

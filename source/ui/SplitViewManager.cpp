@@ -50,43 +50,9 @@ SplitViewManager::SplitViewManager(QWidget* parent)
 
     // Sync tab bar widths with splitter proportions
     connect(m_splitter, &QSplitter::splitterMoved, this, [this]() {
-        if (!isSplit() || !m_rightTabBar) return;
-        QList<int> sizes = m_splitter->sizes();
-        if (sizes.size() >= 2 && sizes[0] + sizes[1] > 0) {
-            m_tabBarLayout->setStretch(0, sizes[0]);
-            m_tabBarLayout->setStretch(1, sizes[1]);
-        }
-    });
-
-    // --- Create left pane (always exists) ---
-    m_leftTabBar = new TabBar(m_tabBarContainer);
-    m_leftViewportStack = new QStackedWidget(m_splitter);
-    m_leftViewportStack->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    m_leftViewportStack->setMinimumWidth(200);
-    m_leftTabManager = new TabManager(m_leftTabBar, m_leftViewportStack, this);
-
-    m_tabBarLayout->addWidget(m_leftTabBar, 1);
-    m_splitter->addWidget(m_leftViewportStack);
-
-    // Connect left pane signals
-    connect(m_leftTabManager, &TabManager::currentViewportChanged,
-            this, &SplitViewManager::onLeftViewportChanged);
-    connect(m_leftTabManager, &TabManager::tabCloseAttempted,
-            this, &SplitViewManager::onLeftTabCloseAttempted);
-    connect(m_leftTabManager, &TabManager::tabCloseRequested,
-            this, &SplitViewManager::onLeftTabCloseRequested);
-
-    // Tab context menu: split/merge
-    connect(m_leftTabBar, &TabBar::splitRequested, this, [this](int index) {
-        splitTab(index, Left);
-    });
-    connect(m_leftTabBar, &TabBar::mergeAllRequested, this, [this]() {
-        mergePanes();
-    });
-
-    // Forward left-pane tab count changes to the unified totalTabCountChanged signal.
-    connect(m_leftTabBar, &TabBar::tabCountChanged, this, [this](int) {
-        emit totalTabCountChanged(totalTabCount());
+        const QList<int> sizes = m_splitter->sizes();
+        for (int p = 0; p < m_paneCount && p < sizes.size(); ++p)
+            m_tabBarLayout->setStretch(p, qMax(1, sizes[p]));
     });
 
     // Application-level event filter catches mouse/tablet/touch on ANY
@@ -94,11 +60,8 @@ SplitViewManager::SplitViewManager(QWidget* parent)
     // and scroll-bar proximity/reposition (SB1).
     QApplication::instance()->installEventFilter(this);
 
-    // No right pane initially
-    m_activePane = Left;
-
-    // Enhanced scroll bars (SB1): read the persisted pin state, then create
-    // the always-present left pane's overlay bars.
+    // Enhanced scroll bars (SB1): read the persisted pin state before the
+    // first pane makes its overlay bars.
     {
         QSettings settings;
         m_scrollBarsPinned = settings.value(QStringLiteral("scrollbar/pinned"),
@@ -114,12 +77,16 @@ SplitViewManager::SplitViewManager(QWidget* parent)
                       ? ViewportScrollBar::DockEdge::Bottom
                       : ViewportScrollBar::DockEdge::Top;
     }
-    createScrollBars(Left);
+
+    createPane();  // The left pane always exists
 }
 
 SplitViewManager::~SplitViewManager()
 {
-    // TabManagers are children of this, so Qt handles deletion
+    // The TabManagers own the viewports: they go before the stacks that hold
+    // them, or the stacks delete the viewports first and the TabManagers again.
+    for (int p = 0; p < m_paneCount; ++p)
+        delete m_tabManagers[p];
 }
 
 // ============================================================================
@@ -133,7 +100,7 @@ SplitViewManager::Pane SplitViewManager::activePane() const
 
 void SplitViewManager::setActivePane(Pane pane)
 {
-    if (pane == Right && !m_rightTabManager)
+    if (pane >= m_paneCount)
         return;
 
     if (m_activePane != pane) {
@@ -154,17 +121,17 @@ DocumentViewport* SplitViewManager::activeViewport() const
 QWidget* SplitViewManager::activePaneContainer() const
 {
     QStackedWidget* stack = stackForPane(m_activePane);
-    // Falls back to the left stack, which always exists, if the right pane was
-    // torn down while still marked active.
-    return stack ? static_cast<QWidget*>(stack)
-                 : static_cast<QWidget*>(m_leftViewportStack);
+    // Falls back to the left stack, which always exists.
+    return stack ? stack : m_stacks[Left];
 }
 
 DocumentViewport* SplitViewManager::inactiveViewport() const
 {
-    if (!isSplit()) return nullptr;
-    TabManager* tm = (m_activePane == Left) ? m_rightTabManager : m_leftTabManager;
-    return tm ? tm->currentViewport() : nullptr;
+    // With three panes: the first pane that is not the active one.
+    for (int p = 0; p < m_paneCount; ++p) {
+        if (p != m_activePane) return m_tabManagers[p]->currentViewport();
+    }
+    return nullptr;
 }
 
 // ============================================================================
@@ -173,49 +140,76 @@ DocumentViewport* SplitViewManager::inactiveViewport() const
 
 bool SplitViewManager::isSplit() const
 {
-    return m_rightTabManager != nullptr;
+    return m_paneCount > 1;
+}
+
+int SplitViewManager::paneBeside(Pane source, bool newPaneOk)
+{
+    if (newPaneOk && m_paneCount < kMaxPanes) {
+        createPane();
+        return m_paneCount - 1;
+    }
+    return source + 1 < m_paneCount ? source + 1 : source - 1;
 }
 
 void SplitViewManager::splitTab(int tabIndex, Pane sourcePane)
 {
-    TabManager* source = (sourcePane == Left) ? m_leftTabManager : m_rightTabManager;
+    TabManager* source = tabManager(sourcePane);
     if (!source || tabIndex < 0 || tabIndex >= source->tabCount())
         return;
 
-    // Don't split if it's the only tab in the only pane
-    if (source->tabCount() <= 1 && !isSplit())
+    // A tab alone in its pane gets no new pane: that would only move the pane.
+    const int target = paneBeside(sourcePane, source->tabCount() > 1);
+    if (target < 0)
         return;
-
-    // Don't move if source has only 1 tab and it's the left pane while split
-    // (moving it right would empty the left; the auto-merge handles right→empty)
-    if (source->tabCount() <= 1 && sourcePane == Left && isSplit())
-        return;
-
-    // Create right pane if needed
-    if (!isSplit()) {
-        createRightPane();
-    }
-
-    TabManager* target = (sourcePane == Left) ? m_rightTabManager : m_leftTabManager;
 
     // Detach viewport from source, attach to target (preserving state)
     TabManager::DetachedTab tab = source->detachTab(tabIndex);
     if (!tab.viewport)
         return;
 
-    target->attachTab(tab.viewport, tab.title, tab.modified, tab.tabId);
+    m_tabManagers[target]->attachTab(tab.viewport, tab.title, tab.modified, tab.tabId);
 
-    // If source pane (right) is now empty, auto-merge
-    if (m_rightTabManager && m_rightTabManager->tabCount() == 0) {
-        destroyRightPane();
-    }
-
-    // Activate the target pane
-    Pane targetPane = (sourcePane == Left) ? Right : Left;
-    setActivePane(targetPane);
+    setActivePane(static_cast<Pane>(target));
+    collapseEmptyPanes();
 
     // Recenter all visible viewports after geometry settles
     recenterAllViewports();
+}
+
+void SplitViewManager::openBeside(int tabIndex, Pane sourcePane)
+{
+    TabManager* source = tabManager(sourcePane);
+    if (!source || tabIndex < 0 || tabIndex >= source->tabCount())
+        return;
+
+    Document* doc = source->documentAt(tabIndex);
+    const QString title = source->tabTitle(tabIndex);
+    const bool modified = source->isTabModified(tabIndex);
+    const int target = doc ? paneBeside(sourcePane, true) : -1;
+    if (target < 0)
+        return;
+
+    TabManager* tm = m_tabManagers[target];
+    tm->markTabModified(tm->createTab(doc, title), modified);
+
+    setActivePane(static_cast<Pane>(target));
+    recenterAllViewports();
+}
+
+void SplitViewManager::moveAllTabs(int from, int to)
+{
+    TabManager* source = m_tabManagers[from];
+    TabManager* target = m_tabManagers[to];
+    // An empty target takes the place of the source: its front tab stays in front.
+    const int front = target->tabCount() == 0 ? source->currentIndex() : -1;
+
+    while (source->tabCount() > 0) {
+        TabManager::DetachedTab tab = source->detachTab(0);
+        if (!tab.viewport) break;
+        target->attachTab(tab.viewport, tab.title, tab.modified, tab.tabId);
+    }
+    if (front >= 0) m_tabBars[to]->setCurrentIndex(front);
 }
 
 void SplitViewManager::mergePanes()
@@ -223,19 +217,31 @@ void SplitViewManager::mergePanes()
     if (!isSplit())
         return;
 
-    // Move all tabs from right to left (preserving state)
-    while (m_rightTabManager->tabCount() > 0) {
-        TabManager::DetachedTab tab = m_rightTabManager->detachTab(0);
-        if (!tab.viewport) break;
-
-        m_leftTabManager->attachTab(tab.viewport, tab.title, tab.modified, tab.tabId);
-    }
-
-    destroyRightPane();
+    // Move all tabs to the left pane (preserving state)
+    for (int p = 1; p < m_paneCount; ++p)
+        moveAllTabs(p, Left);
+    while (m_paneCount > 1)
+        destroyLastPane();
     setActivePane(Left);
 
     // Recenter after merging back to single pane
     recenterAllViewports();
+}
+
+void SplitViewManager::collapseEmptyPanes()
+{
+    for (int p = 0; p < m_paneCount && m_paneCount > 1; ) {
+        if (m_tabManagers[p]->tabCount() > 0) {
+            ++p;
+            continue;
+        }
+        for (int q = p; q < m_paneCount - 1; ++q)
+            moveAllTabs(q + 1, q);
+        // The active note moved one pane to the left with its tabs.
+        if (m_activePane > p)
+            m_activePane = static_cast<Pane>(m_activePane - 1);
+        destroyLastPane();
+    }
 }
 
 // ============================================================================
@@ -249,15 +255,16 @@ int SplitViewManager::createTab(Document* doc, const QString& title)
 
 int SplitViewManager::createTabInPane(Document* doc, const QString& title, Pane pane)
 {
-    TabManager* tm = (pane == Left) ? m_leftTabManager : m_rightTabManager;
-    if (!tm) tm = m_leftTabManager;
+    TabManager* tm = tabManager(pane);
+    if (!tm) tm = m_tabManagers[Left];
     return tm->createTab(doc, title);
 }
 
 int SplitViewManager::totalTabCount() const
 {
-    int count = m_leftTabManager ? m_leftTabManager->tabCount() : 0;
-    if (m_rightTabManager) count += m_rightTabManager->tabCount();
+    int count = 0;
+    for (int p = 0; p < m_paneCount; ++p)
+        count += m_tabManagers[p]->tabCount();
     return count;
 }
 
@@ -269,17 +276,18 @@ int SplitViewManager::activeTabCount() const
 
 TabManager* SplitViewManager::activeTabManager() const
 {
-    if (m_activePane == Right && m_rightTabManager)
-        return m_rightTabManager;
-    return m_leftTabManager;
+    return m_tabManagers[m_activePane < m_paneCount ? m_activePane : Left];
 }
 
-TabManager* SplitViewManager::leftTabManager() const { return m_leftTabManager; }
-TabManager* SplitViewManager::rightTabManager() const { return m_rightTabManager; }
-TabBar* SplitViewManager::leftTabBar() const { return m_leftTabBar; }
-TabBar* SplitViewManager::rightTabBar() const { return m_rightTabBar; }
-QStackedWidget* SplitViewManager::leftViewportStack() const { return m_leftViewportStack; }
-QStackedWidget* SplitViewManager::rightViewportStack() const { return m_rightViewportStack; }
+TabManager* SplitViewManager::tabManager(Pane pane) const
+{
+    return pane < m_paneCount ? m_tabManagers[pane] : nullptr;
+}
+
+TabBar* SplitViewManager::tabBar(Pane pane) const
+{
+    return pane < m_paneCount ? m_tabBars[pane] : nullptr;
+}
 
 // ============================================================================
 // Iteration
@@ -288,13 +296,9 @@ QStackedWidget* SplitViewManager::rightViewportStack() const { return m_rightVie
 QVector<SplitViewManager::TabRef> SplitViewManager::allTabs() const
 {
     QVector<TabRef> refs;
-    if (m_leftTabManager) {
-        for (int i = 0; i < m_leftTabManager->tabCount(); ++i)
-            refs.append({Left, i});
-    }
-    if (m_rightTabManager) {
-        for (int i = 0; i < m_rightTabManager->tabCount(); ++i)
-            refs.append({Right, i});
+    for (int p = 0; p < m_paneCount; ++p) {
+        for (int i = 0; i < m_tabManagers[p]->tabCount(); ++i)
+            refs.append({static_cast<Pane>(p), i});
     }
     return refs;
 }
@@ -303,8 +307,8 @@ void SplitViewManager::updateTheme(bool darkMode, const QColor& accentColor)
 {
     m_darkMode = darkMode;
     m_accentColor = accentColor;
-    if (m_leftTabBar) m_leftTabBar->updateTheme(darkMode, accentColor);
-    if (m_rightTabBar) m_rightTabBar->updateTheme(darkMode, accentColor);
+    for (int p = 0; p < m_paneCount; ++p)
+        m_tabBars[p]->updateTheme(darkMode, accentColor);
     applyScrollBarDarkMode();
     updateActivePaneIndicator();
 }
@@ -313,159 +317,133 @@ QWidget* SplitViewManager::tabBarContainer() const { return m_tabBarContainer; }
 QSplitter* SplitViewManager::viewportSplitter() const { return m_splitter; }
 
 // ============================================================================
-// Signal Handlers
-// ============================================================================
-
-void SplitViewManager::onLeftViewportChanged(DocumentViewport* vp)
-{
-    bindScrollBars(Left, vp);
-    if (m_activePane == Left) {
-        emit activeViewportChanged(vp);
-    }
-}
-
-void SplitViewManager::onRightViewportChanged(DocumentViewport* vp)
-{
-    bindScrollBars(Right, vp);
-    if (m_activePane == Right) {
-        emit activeViewportChanged(vp);
-    }
-}
-
-void SplitViewManager::onLeftTabCloseAttempted(int index, DocumentViewport* vp)
-{
-    int tabId = m_leftTabManager->tabIdAt(index);
-    emit tabCloseAttempted(tabId, vp, Left);
-}
-
-void SplitViewManager::onRightTabCloseAttempted(int index, DocumentViewport* vp)
-{
-    if (!m_rightTabManager) return;
-    int tabId = m_rightTabManager->tabIdAt(index);
-    emit tabCloseAttempted(tabId, vp, Right);
-}
-
-void SplitViewManager::onLeftTabCloseRequested(int index, DocumentViewport* vp)
-{
-    int tabId = m_leftTabManager->tabIdAt(index);
-    emit tabCloseRequested(tabId, vp, Left);
-}
-
-void SplitViewManager::onRightTabCloseRequested(int index, DocumentViewport* vp)
-{
-    if (!m_rightTabManager) return;
-    int tabId = m_rightTabManager->tabIdAt(index);
-    emit tabCloseRequested(tabId, vp, Right);
-}
-
-// ============================================================================
 // Private: Pane Management
 // ============================================================================
 
-void SplitViewManager::createRightPane()
+void SplitViewManager::createPane()
 {
-    if (m_rightTabManager)
+    if (m_paneCount >= kMaxPanes)
         return;
 
-    m_rightTabBar = new TabBar(m_tabBarContainer);
-    m_rightViewportStack = new QStackedWidget(m_splitter);
-    m_rightViewportStack->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    m_rightViewportStack->setMinimumWidth(200);
-    m_rightTabManager = new TabManager(m_rightTabBar, m_rightViewportStack, this);
+    const Pane pane = static_cast<Pane>(m_paneCount);
+    TabBar* bar = new TabBar(m_tabBarContainer);
+    QStackedWidget* stack = new QStackedWidget(m_splitter);
+    stack->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    stack->setMinimumWidth(200);
+    TabManager* tm = new TabManager(bar, stack, this);
 
-    m_splitter->addWidget(m_rightViewportStack);
+    m_tabBars[pane] = bar;
+    m_stacks[pane] = stack;
+    m_tabManagers[pane] = tm;
+    ++m_paneCount;
+
+    m_splitter->addWidget(stack);
 
     // Even split
-    m_splitter->setSizes({1, 1});
+    QList<int> sizes;
+    for (int p = 0; p < m_paneCount; ++p) sizes.append(1);
+    m_splitter->setSizes(sizes);
 
     updateTabBarContainerLayout();
 
-    // Connect right pane signals
-    connect(m_rightTabManager, &TabManager::currentViewportChanged,
-            this, &SplitViewManager::onRightViewportChanged);
-    connect(m_rightTabManager, &TabManager::tabCloseAttempted,
-            this, &SplitViewManager::onRightTabCloseAttempted);
-    connect(m_rightTabManager, &TabManager::tabCloseRequested,
-            this, &SplitViewManager::onRightTabCloseRequested);
+    connect(tm, &TabManager::currentViewportChanged, this, [this, pane](DocumentViewport* vp) {
+        bindScrollBars(pane, vp);
+        if (m_activePane == pane) {
+            emit activeViewportChanged(vp);
+        }
+    });
+    connect(tm, &TabManager::tabCloseAttempted, this, [this, pane, tm](int index, DocumentViewport* vp) {
+        emit tabCloseAttempted(tm->tabIdAt(index), vp, pane);
+    });
+    connect(tm, &TabManager::tabCloseRequested, this, [this, pane, tm](int index, DocumentViewport* vp) {
+        emit tabCloseRequested(tm->tabIdAt(index), vp, pane);
+    });
 
     // Tab context menu: split/merge
-    connect(m_rightTabBar, &TabBar::splitRequested, this, [this](int index) {
-        splitTab(index, Right);
+    connect(bar, &TabBar::splitRequested, this, [this, pane](int index) {
+        splitTab(index, pane);
     });
-    connect(m_rightTabBar, &TabBar::mergeAllRequested, this, [this]() {
+    connect(bar, &TabBar::openBesideRequested, this, [this, pane](int index) {
+        openBeside(index, pane);
+    });
+    connect(bar, &TabBar::mergeAllRequested, this, [this]() {
         mergePanes();
     });
 
-    // Forward right-pane tab count changes to the unified totalTabCountChanged signal.
-    connect(m_rightTabBar, &TabBar::tabCountChanged, this, [this](int) {
+    // Forward this pane's tab count changes to the unified totalTabCountChanged signal.
+    connect(bar, &TabBar::tabCountChanged, this, [this](int) {
         emit totalTabCountChanged(totalTabCount());
     });
 
     // Apply cached theme to new tab bar
     if (m_accentColor.isValid())
-        m_rightTabBar->updateTheme(m_darkMode, m_accentColor);
+        bar->updateTheme(m_darkMode, m_accentColor);
 
     // Update context menu state
-    m_leftTabBar->setMergeEnabled(true);
-    m_rightTabBar->setMergeEnabled(true);
+    for (int p = 0; p < m_paneCount; ++p)
+        m_tabBars[p]->setMergeEnabled(isSplit());
 
     // SB1: give the new pane its own overlay scroll bars, bound to its viewport.
-    createScrollBars(Right);
+    createScrollBars(pane);
 
     updateActivePaneIndicator();
-    emit splitStateChanged(true);
+    if (isSplit())
+        emit splitStateChanged(true);
 }
 
-void SplitViewManager::destroyRightPane()
+void SplitViewManager::destroyLastPane()
 {
-    if (!m_rightTabManager)
+    if (m_paneCount <= 1)
         return;
 
-    if (m_activePane == Right)
-        m_activePane = Left;
+    const Pane pane = static_cast<Pane>(m_paneCount - 1);
+    if (m_activePane == pane)
+        m_activePane = static_cast<Pane>(pane - 1);
 
-    // SB1: tear down the right pane's overlay bars before the stack is deleted.
-    destroyScrollBars(Right);
+    // SB1: tear down the pane's overlay bars before the stack is deleted.
+    destroyScrollBars(pane);
 
     // Disconnect all signals so no stale emissions occur
-    disconnect(m_rightTabManager, nullptr, this, nullptr);
-    disconnect(m_rightTabBar, nullptr, this, nullptr);
+    disconnect(m_tabManagers[pane], nullptr, this, nullptr);
+    disconnect(m_tabBars[pane], nullptr, this, nullptr);
 
     // Hide immediately so they disappear from the UI
-    m_rightTabBar->hide();
-    m_rightViewportStack->hide();
+    m_tabBars[pane]->hide();
+    m_stacks[pane]->hide();
 
     // Use deleteLater() instead of delete -- the context menu action
     // that triggered mergePanes() may still be on the call stack inside
     // TabBar::contextMenuEvent, so destroying the TabBar synchronously
     // would be a use-after-free.
-    m_rightTabManager->deleteLater();
-    m_rightTabBar->deleteLater();
-    m_rightViewportStack->deleteLater();
+    m_tabManagers[pane]->deleteLater();
+    m_tabBars[pane]->deleteLater();
+    m_stacks[pane]->deleteLater();
 
-    m_rightTabManager = nullptr;
-    m_rightTabBar = nullptr;
-    m_rightViewportStack = nullptr;
+    m_tabManagers[pane] = nullptr;
+    m_tabBars[pane] = nullptr;
+    m_stacks[pane] = nullptr;
+    --m_paneCount;
 
     updateTabBarContainerLayout();
 
     // Update context menu state
-    m_leftTabBar->setMergeEnabled(false);
+    for (int p = 0; p < m_paneCount; ++p)
+        m_tabBars[p]->setMergeEnabled(isSplit());
 
     updateActivePaneIndicator();
-    emit splitStateChanged(false);
+    emit splitStateChanged(isSplit());
 
     // Title refresh: setActivePane() short-circuits when the new pane equals
-    // the old (we set m_activePane=Left above), so subscribers like the
-    // navigation bar would otherwise miss the post-merge viewport switch
-    // (the last activeViewportChanged could be nullptr from the right pane
-    // emptying while it was still the active pane).
+    // the old (m_activePane was moved above), so subscribers like the
+    // navigation bar would otherwise miss the viewport switch (the last
+    // activeViewportChanged could be nullptr from the pane emptying while it
+    // was still the active pane).
     emit activeViewportChanged(activeViewport());
 
-    // Tab-bar autohide refresh: when the right pane is destroyed with 0 tabs
-    // (e.g., user closed the last right tab while left has only 1 tab), the
-    // surviving left TabBar's count never changed so it emits no tabCountChanged,
-    // and the right TabBar's deferred tabCountChanged is dropped because we
+    // Tab-bar autohide refresh: when a pane is destroyed with 0 tabs (e.g.,
+    // user closed its last tab while the left pane has only 1 tab), the
+    // surviving TabBar's count never changed so it emits no tabCountChanged,
+    // and the destroyed TabBar's deferred tabCountChanged is dropped because we
     // disconnected it above. Without this explicit emit, MainWindow's autohide
     // handler would never re-evaluate after the merge.
     emit totalTabCountChanged(totalTabCount());
@@ -478,19 +456,16 @@ void SplitViewManager::updateTabBarContainerLayout()
         delete m_tabBarLayout->takeAt(0);
     }
 
-    m_tabBarLayout->addWidget(m_leftTabBar, 1);
-    m_leftTabBar->show();
-
-    if (m_rightTabBar) {
-        m_tabBarLayout->addWidget(m_rightTabBar, 1);
-        m_rightTabBar->show();
+    for (int p = 0; p < m_paneCount; ++p) {
+        m_tabBarLayout->addWidget(m_tabBars[p], 1);
+        m_tabBars[p]->show();
     }
 }
 
 void SplitViewManager::updateActivePaneIndicator()
 {
     if (!isSplit()) {
-        m_leftViewportStack->setStyleSheet(QString());
+        m_stacks[Left]->setStyleSheet(QString());
         return;
     }
 
@@ -501,12 +476,8 @@ void SplitViewManager::updateActivePaneIndicator()
     static const QString inactiveStyle = QStringLiteral(
         "QStackedWidget { border-top: 2px solid transparent; }");
 
-    m_leftViewportStack->setStyleSheet(
-        m_activePane == Left ? activeStyle : inactiveStyle);
-    if (m_rightViewportStack) {
-        m_rightViewportStack->setStyleSheet(
-            m_activePane == Right ? activeStyle : inactiveStyle);
-    }
+    for (int p = 0; p < m_paneCount; ++p)
+        m_stacks[p]->setStyleSheet(m_activePane == p ? activeStyle : inactiveStyle);
 }
 
 // ============================================================================
@@ -516,12 +487,8 @@ void SplitViewManager::updateActivePaneIndicator()
 void SplitViewManager::recenterAllViewports()
 {
     QTimer::singleShot(0, this, [this]() {
-        if (m_leftTabManager) {
-            if (DocumentViewport* vp = m_leftTabManager->currentViewport())
-                vp->zoomToWidth();
-        }
-        if (m_rightTabManager) {
-            if (DocumentViewport* vp = m_rightTabManager->currentViewport())
+        for (int p = 0; p < m_paneCount; ++p) {
+            if (DocumentViewport* vp = m_tabManagers[p]->currentViewport())
                 vp->zoomToWidth();
         }
     });
@@ -537,10 +504,8 @@ bool SplitViewManager::eventFilter(QObject* watched, QEvent* event)
 
     // SB1: keep overlay bars laid out when a pane stack resizes or is shown.
     if (type == QEvent::Resize || type == QEvent::Show) {
-        if (watched == m_leftViewportStack) {
-            repositionScrollBars(Left);
-        } else if (m_rightViewportStack && watched == m_rightViewportStack) {
-            repositionScrollBars(Right);
+        for (int p = 0; p < m_paneCount; ++p) {
+            if (watched == m_stacks[p]) repositionScrollBars(static_cast<Pane>(p));
         }
     }
 
@@ -555,17 +520,13 @@ bool SplitViewManager::eventFilter(QObject* watched, QEvent* event)
     case QEvent::TabletPress:
     case QEvent::TouchBegin:
         if (isSplit()) {
-            if (QWidget* target = qobject_cast<QWidget*>(watched)) {
-                // Walk up the parent chain to find the owning pane.
-                for (QWidget* w = target; w != nullptr; w = w->parentWidget()) {
-                    if (w == m_leftViewportStack || w == m_leftTabBar) {
-                        setActivePane(Left);
-                        break;
-                    }
-                    if (w == m_rightViewportStack || w == m_rightTabBar) {
-                        setActivePane(Right);
-                        break;
-                    }
+            // Walk up the parent chain to find the owning pane.
+            for (QWidget* w = qobject_cast<QWidget*>(watched); w != nullptr; w = w->parentWidget()) {
+                int p = 0;
+                while (p < m_paneCount && w != m_stacks[p] && w != m_tabBars[p]) ++p;
+                if (p < m_paneCount) {
+                    setActivePane(static_cast<Pane>(p));
+                    break;
                 }
             }
         }
@@ -601,12 +562,12 @@ bool SplitViewManager::defaultScrollBarsPinned()
 
 QStackedWidget* SplitViewManager::stackForPane(Pane pane) const
 {
-    return (pane == Left) ? m_leftViewportStack : m_rightViewportStack;
+    return pane < m_paneCount ? m_stacks[pane] : nullptr;
 }
 
 DocumentViewport* SplitViewManager::viewportForPane(Pane pane) const
 {
-    TabManager* tm = (pane == Left) ? m_leftTabManager : m_rightTabManager;
+    TabManager* tm = tabManager(pane);
     return tm ? tm->currentViewport() : nullptr;
 }
 
@@ -825,7 +786,7 @@ void SplitViewManager::syncPageWheelVisibility(Pane pane)
     // and the vertical bar is on the left, to avoid a duplicate/overlap (SP3).
     // That action bar only overlaps the left pane, so in split view the right
     // pane's wheel is exempt from the conflict.
-    const bool rightPaneInSplit = isSplit() && (pane == Right);
+    const bool rightPaneInSplit = pane != Left;
     const bool actionBarConflict =
         m_pagePanelActionBarShown && (m_vEdge == ViewportScrollBar::DockEdge::Left)
         && !rightPaneInSplit;
@@ -1033,7 +994,7 @@ void SplitViewManager::updateScrollBarDocumentMap(DocumentViewport* vp)
 
     // Find the pane currently bound to this viewport.
     int paneIdx = -1;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPanes; ++i) {
         if (m_paneBars[i].bound == vp) { paneIdx = i; break; }
     }
     if (paneIdx < 0) return;
@@ -1121,7 +1082,7 @@ void SplitViewManager::updateScrollBarSearchMarkers(
     if (!vp) return;
 
     int paneIdx = -1;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPanes; ++i) {
         if (m_paneBars[i].bound == vp) { paneIdx = i; break; }
     }
     if (paneIdx < 0) return;
@@ -1193,7 +1154,7 @@ void SplitViewManager::updateScrollBarSearchMarkers(
 void SplitViewManager::clearScrollBarSearchMarkers(DocumentViewport* vp)
 {
     if (!vp) return;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPanes; ++i) {
         if (m_paneBars[i].bound == vp && m_paneBars[i].vBar) {
             m_paneBars[i].vBar->clearSearchMarkers();
             return;
@@ -1322,7 +1283,7 @@ void SplitViewManager::hideScrollBar(Pane pane, BarAxis axis)
 
 void SplitViewManager::applyScrollBarDarkMode()
 {
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPanes; ++i) {
         if (m_paneBars[i].vBar) m_paneBars[i].vBar->setDarkMode(m_darkMode);
         if (m_paneBars[i].hBar) m_paneBars[i].hBar->setDarkMode(m_darkMode);
         if (m_paneBars[i].wheel) m_paneBars[i].wheel->setDarkMode(m_darkMode);  // SP3
@@ -1338,8 +1299,7 @@ void SplitViewManager::setScrollBarsHidden(bool hidden)
     m_scrollBarsHidden = hidden;
     QSettings().setValue(QStringLiteral("scrollbar/hidden"), hidden);
     // One place decides hidden / pinned / floating for a pane.
-    applyEdgelessVisibility(Pane::Left);
-    applyEdgelessVisibility(Pane::Right);
+    for (int p = 0; p < m_paneCount; ++p) applyEdgelessVisibility(static_cast<Pane>(p));
 }
 
 void SplitViewManager::setScrollBarsPinned(bool pinned)
@@ -1350,7 +1310,7 @@ void SplitViewManager::setScrollBarsPinned(bool pinned)
     m_scrollBarsPinned = pinned;
     QSettings().setValue(QStringLiteral("scrollbar/pinned"), pinned);
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPanes; ++i) {
         PaneBars& b = m_paneBars[i];
         if (!b.vBar) continue;
         if (pinned) {
@@ -1376,7 +1336,7 @@ void SplitViewManager::setScrollBarVerticalEdge(ViewportScrollBar::DockEdge edge
     QSettings().setValue(QStringLiteral("scrollbar/verticalEdge"),
                          edge == ViewportScrollBar::DockEdge::Right
                              ? QStringLiteral("Right") : QStringLiteral("Left"));
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPanes; ++i) {
         if (m_paneBars[i].vBar) m_paneBars[i].vBar->setDockEdge(edge);
         repositionScrollBars(static_cast<Pane>(i));
         // SP3: moving to/from the left edge changes the action-bar conflict.
@@ -1389,7 +1349,7 @@ void SplitViewManager::setPagePanelActionBarShown(bool shown)
     if (m_pagePanelActionBarShown == shown) return;
     m_pagePanelActionBarShown = shown;
     // Only affects the floating page-wheel; re-evaluate it for both panes.
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPanes; ++i) {
         syncPageWheelVisibility(static_cast<Pane>(i));
     }
 }
@@ -1405,7 +1365,7 @@ void SplitViewManager::setScrollBarHorizontalEdge(ViewportScrollBar::DockEdge ed
     QSettings().setValue(QStringLiteral("scrollbar/horizontalEdge"),
                          edge == ViewportScrollBar::DockEdge::Bottom
                              ? QStringLiteral("Bottom") : QStringLiteral("Top"));
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPanes; ++i) {
         if (m_paneBars[i].hBar) m_paneBars[i].hBar->setDockEdge(edge);
         repositionScrollBars(static_cast<Pane>(i));
     }
@@ -1441,10 +1401,7 @@ void SplitViewManager::proximityFloatCheck(QEvent* event)
         globalPos = SN_MOUSE_GLOBAL_POSF(me);
     }
 
-    checkPaneProximity(Left, globalPos);
-    if (isSplit()) {
-        checkPaneProximity(Right, globalPos);
-    }
+    for (int p = 0; p < m_paneCount; ++p) checkPaneProximity(static_cast<Pane>(p), globalPos);
 }
 
 void SplitViewManager::checkPaneProximity(Pane pane, const QPointF& globalPos)

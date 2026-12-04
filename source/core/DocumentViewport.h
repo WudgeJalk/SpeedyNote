@@ -2467,6 +2467,14 @@ public:
     void notifyDocumentStructureChanged();
 
     /**
+     * @brief True when another viewport shows the same Document.
+     *
+     * A note can be open in two tabs, side by side. The views then tell each
+     * other about each change, and no page or tile leaves the memory.
+     */
+    bool hasSiblingView() const;
+
+    /**
      * @brief Notify viewport that the PDF provider changed (relinked or cleared).
      *
      * Invalidates the PDF tile cache and triggers a repaint so the new
@@ -4063,6 +4071,12 @@ private:
     bool m_eraserGesturePartial = false;
 
     // ===== Undo/Redo State (unified) =====
+    static QVector<DocumentViewport*> s_allViews;  ///< Each live viewport, to find the views of one Document
+    /// Tells the other views of this Document that it changed.
+    void notifySiblings(bool structureChanged);
+    /// Another view changed this Document: drop what can point at deleted data, repaint.
+    void onSiblingChanged(bool structureChanged);
+
     QStack<UndoAction> m_undoStack;   ///< Global undo stack (both paged and edgeless)
     QStack<UndoAction> m_redoStack;   ///< Global redo stack (both paged and edgeless)
     static constexpr int MAX_UNDO = 100;  ///< Max undo actions

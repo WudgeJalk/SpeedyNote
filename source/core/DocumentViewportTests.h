@@ -19,6 +19,8 @@
 #include "../objects/OcrTextObject.h"
 #include "../objects/ConnectorObject.h"
 #include "../objects/ShapeObject.h"
+#include "../ui/SplitViewManager.h"
+#include "../ui/TabManager.h"
 #include "../ui/banners/MissingPdfBanner.h"
 #include "../ui/panels/InlineTextBoxEditor.h"
 #include "../ui/panels/LinkObjectBar.h"
@@ -8464,6 +8466,113 @@ public:
         return true;
     }
 
+    // A note open in two tabs: the two views know each other and follow each other.
+    static bool testTwoViewsOfOneNote() {
+        printf("  testTwoViewsOfOneNote... ");
+
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+
+        auto doc = Document::createNew("Two views");
+        doc->addPage();
+
+        DocumentViewport first;
+        first.resize(900, 700);
+        first.setDocument(doc.get());
+        if (first.hasSiblingView()) return fail("one view must have no sibling");
+        {
+            DocumentViewport second;
+            second.resize(900, 700);
+            second.setDocument(doc.get());
+            if (!first.hasSiblingView() || !second.hasSiblingView())
+                return fail("two views of one note must see each other");
+
+            UndoAction action;
+            action.objectPageIndex = 0;
+            first.m_undoStack.push(action);
+            first.ensurePageLayoutCache();
+
+            doc->addPage();
+            second.notifyDocumentStructureChanged();
+            first.ensurePageLayoutCache();
+            if (first.m_pageYCache.size() != doc->pageCount())
+                return fail("the other view kept its old page layout");
+            if (!first.m_undoStack.isEmpty()) return fail("the other view kept undo steps for moved pages");
+
+            first.ensurePageLayoutCache();
+            emit second.documentModified();
+            if (first.m_pageLayoutDirty) return fail("a plain change must not rebuild the page layout");
+        }
+        if (first.hasSiblingView()) return fail("a closed view must not count as a sibling");
+
+        printf("PASSED\n");
+        return true;
+    }
+
+    // Up to three panes side by side; a pane with no tab goes; one note can show twice.
+    static bool testThreePanes() {
+        printf("  testThreePanes... ");
+
+        auto fail = [](const char* message) {
+            printf("FAILED: %s\n", message);
+            return false;
+        };
+        using Pane = SplitViewManager::Pane;
+
+        auto a = Document::createNew("A");
+        auto b = Document::createNew("B");
+        auto c = Document::createNew("C");
+
+        SplitViewManager panes;
+        panes.resize(1200, 700);
+        auto tabs = [&panes](Pane pane) {
+            TabManager* tm = panes.tabManager(pane);
+            return tm ? tm->tabCount() : -1;
+        };
+
+        panes.createTab(a.get(), "A");
+        panes.createTab(b.get(), "B");
+        panes.createTab(c.get(), "C");
+        if (panes.paneCount() != 1 || tabs(Pane::Left) != 3 || tabs(Pane::Right) != -1)
+            return fail("three tabs must start in one pane");
+
+        panes.splitTab(2, Pane::Left);  // [A B] [C]
+        if (panes.paneCount() != 2 || tabs(Pane::Left) != 2 || tabs(Pane::Right) != 1)
+            return fail("the first split must make a second pane");
+
+        panes.splitTab(1, Pane::Left);  // [A] [C] [B]
+        if (panes.paneCount() != 3 || tabs(Pane::Third) != 1 || panes.activePane() != Pane::Third
+            || panes.tabManager(Pane::Third)->documentAt(0) != b.get())
+            return fail("the second split must make a third pane");
+
+        panes.splitTab(0, Pane::Left);  // No room for a fourth pane: [C A] [B]
+        if (panes.paneCount() != 2 || tabs(Pane::Left) != 2 || tabs(Pane::Right) != 1
+            || panes.tabManager(Pane::Right)->documentAt(0) != b.get())
+            return fail("an empty pane must go, and the panes on its right move left");
+
+        panes.openBeside(0, Pane::Right);  // [C A] [B] [B]
+        TabManager* third = panes.tabManager(Pane::Third);
+        if (panes.paneCount() != 3 || !third || third->documentAt(0) != b.get()
+            || !third->viewportAt(0)->hasSiblingView())
+            return fail("the same note must open a second time in a new pane");
+
+        panes.tabManager(Pane::Right)->closeTab(0);  // [C A] [] [B]
+        panes.collapseEmptyPanes();                  // [C A] [B]
+        if (panes.paneCount() != 2 || panes.tabManager(Pane::Right)->documentAt(0) != b.get()
+            || panes.tabManager(Pane::Right)->viewportAt(0)->hasSiblingView())
+            return fail("closing one of two views must keep the other one");
+
+        panes.mergePanes();
+        if (panes.paneCount() != 1 || tabs(Pane::Left) != 3 || panes.totalTabCount() != 3)
+            return fail("merge must put each tab in the left pane");
+
+        QApplication::processEvents();  // The deferred deletes and recenter timers run on live objects
+        printf("PASSED\n");
+        return true;
+    }
+
     static bool runUnitTests() {
         printf("\n=== DocumentViewport Unit Tests ===\n\n");
         
@@ -8480,6 +8589,8 @@ public:
         };
         
         runTest(testViewportCreation, "testViewportCreation");
+        runTest(testTwoViewsOfOneNote, "testTwoViewsOfOneNote");
+        runTest(testThreePanes, "testThreePanes");
         runTest(testZoomBounds, "testZoomBounds");
         runTest(testLayoutEngine, "testLayoutEngine");
         runTest(testAddPageButton, "testAddPageButton");

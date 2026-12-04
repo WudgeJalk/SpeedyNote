@@ -1,14 +1,14 @@
 #pragma once
 
 // ============================================================================
-// SplitViewManager - Manages dual-pane split view with independent tab bars
+// SplitViewManager - Manages the split view: up to three panes side by side
 // ============================================================================
-// Coordinates two independent panes (left/right), each with its own TabBar,
-// QStackedWidget, and TabManager. Only one pane is "active" at a time; all
-// MainWindow UI actions route through the active pane's viewport.
+// Coordinates one to three panes, each with its own TabBar, QStackedWidget,
+// and TabManager. Only one pane is "active" at a time; all MainWindow UI
+// actions route through the active pane's viewport.
 //
-// When not split, the left pane occupies the full width and the right pane
-// does not exist. Splitting creates the right pane on demand.
+// When not split, the left pane occupies the full width. Panes are created on
+// demand, always on the right, and an empty pane is removed.
 // ============================================================================
 
 #include <QWidget>
@@ -35,7 +35,8 @@ class SplitViewManager : public QWidget {
     Q_OBJECT
 
 public:
-    enum Pane { Left = 0, Right = 1 };
+    enum Pane { Left = 0, Right = 1, Third = 2 };
+    static constexpr int kMaxPanes = 3;
 
     explicit SplitViewManager(QWidget* parent = nullptr);
     ~SplitViewManager() override;
@@ -64,18 +65,33 @@ public:
 
     bool isSplit() const;
 
+    int paneCount() const { return m_paneCount; }
+
     /**
-     * @brief Move a tab from sourcePane to the opposite pane.
+     * @brief Move a tab to the pane on its right.
      *
-     * If not yet split, the right pane is created first.
-     * If moving the last tab out of the right pane, the pane is auto-closed.
+     * A new pane is made while there is room (kMaxPanes) and the tab is not
+     * alone in its pane. With no pane on the right, the tab goes to the pane
+     * on the left. A pane left empty is removed.
      */
     void splitTab(int tabIndex, Pane sourcePane);
 
     /**
-     * @brief Move all right-pane tabs to the left pane, then destroy the right pane.
+     * @brief Show the note of a tab a second time, in the pane beside it.
+     *
+     * Both tabs show the same Document, so writing in one shows in the other.
+     */
+    void openBeside(int tabIndex, Pane sourcePane);
+
+    /**
+     * @brief Move all tabs to the left pane, then destroy the other panes.
      */
     void mergePanes();
+
+    /**
+     * @brief Remove each pane that has no tab; the panes on its right move left.
+     */
+    void collapseEmptyPanes();
 
     // =========================================================================
     // Delegated TabManager API (routes to active pane by default)
@@ -88,14 +104,9 @@ public:
     int activeTabCount() const;
 
     TabManager* activeTabManager() const;
-    TabManager* leftTabManager() const;
-    TabManager* rightTabManager() const;
-
-    TabBar* leftTabBar() const;
-    TabBar* rightTabBar() const;
-
-    QStackedWidget* leftViewportStack() const;
-    QStackedWidget* rightViewportStack() const;
+    /// Null for a pane that does not exist.
+    TabManager* tabManager(Pane pane) const;
+    TabBar* tabBar(Pane pane) const;
 
     // =========================================================================
     // Iteration helpers (for session save, close-all, etc.)
@@ -108,12 +119,11 @@ public:
     QVector<TabRef> allTabs() const;
 
     /**
-     * @brief Apply a function to every TabManager (left, and right if split).
+     * @brief Apply a function to every TabManager, left to right.
      */
     template<typename Func>
     void forEachTabManager(Func fn) {
-        if (m_leftTabManager) fn(m_leftTabManager, Left);
-        if (m_rightTabManager) fn(m_rightTabManager, Right);
+        for (int p = 0; p < m_paneCount; ++p) fn(m_tabManagers[p], static_cast<Pane>(p));
     }
 
     /**
@@ -263,17 +273,13 @@ signals:
      */
     void reviewPdfSourcesRequested(DocumentViewport* viewport);
 
-private slots:
-    void onLeftViewportChanged(DocumentViewport* vp);
-    void onRightViewportChanged(DocumentViewport* vp);
-    void onLeftTabCloseAttempted(int index, DocumentViewport* vp);
-    void onRightTabCloseAttempted(int index, DocumentViewport* vp);
-    void onLeftTabCloseRequested(int index, DocumentViewport* vp);
-    void onRightTabCloseRequested(int index, DocumentViewport* vp);
-
 private:
-    void createRightPane();
-    void destroyRightPane();
+    void createPane();        ///< Adds one pane on the right
+    void destroyLastPane();   ///< Removes the rightmost pane; it must hold no tab
+    /// The pane a tab of @p source goes to: the one on its right, a new one when
+    /// @p newPaneOk and there is room, else the one on its left. -1: none.
+    int paneBeside(Pane source, bool newPaneOk);
+    void moveAllTabs(int from, int to);
     void updateTabBarContainerLayout();
     void updateActivePaneIndicator();
     void recenterAllViewports();
@@ -343,15 +349,11 @@ private:
     void checkPaneProximity(Pane pane, const QPointF& globalPos);
     static bool defaultScrollBarsPinned();
 
-    // Left pane (always exists)
-    TabBar* m_leftTabBar = nullptr;
-    QStackedWidget* m_leftViewportStack = nullptr;
-    TabManager* m_leftTabManager = nullptr;
-
-    // Right pane (created on demand)
-    TabBar* m_rightTabBar = nullptr;
-    QStackedWidget* m_rightViewportStack = nullptr;
-    TabManager* m_rightTabManager = nullptr;
+    // Panes 0..m_paneCount-1 exist, left to right. Pane 0 always exists.
+    TabBar* m_tabBars[kMaxPanes] = {};
+    QStackedWidget* m_stacks[kMaxPanes] = {};
+    TabManager* m_tabManagers[kMaxPanes] = {};
+    int m_paneCount = 0;
 
     // Layout
     QWidget* m_tabBarContainer = nullptr;
@@ -364,8 +366,8 @@ private:
     bool m_darkMode = false;
     QColor m_accentColor;
 
-    // Enhanced scroll bars (SB1), indexed by Pane (Left=0, Right=1)
-    PaneBars m_paneBars[2];
+    // Enhanced scroll bars (SB1), indexed by Pane
+    PaneBars m_paneBars[kMaxPanes];
     bool m_scrollBarsPinned = true;
     bool m_scrollBarsHidden = false;  ///< User turned the scroll bars off: never show them
 

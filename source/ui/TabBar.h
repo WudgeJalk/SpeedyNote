@@ -76,6 +76,7 @@ public:
 
 signals:
     void splitRequested(int tabIndex);
+    void openBesideRequested(int tabIndex);  ///< Show the same note a second time, side by side
     void mergeAllRequested();
 
     /**

@@ -204,6 +204,10 @@ void TabBar::showSplitMenu(const QPoint& globalPos, int tabIndex)
         connect(splitAction, &QAction::triggered, this, [this, tabIndex]() {
             emit splitRequested(tabIndex);
         });
+        QAction* besideAction = menu.addAction(tr("Open Again Side by Side"));
+        connect(besideAction, &QAction::triggered, this, [this, tabIndex]() {
+            emit openBesideRequested(tabIndex);
+        });
     }
 
     if (m_mergeEnabled) {

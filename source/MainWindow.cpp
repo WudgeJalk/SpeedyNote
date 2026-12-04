@@ -573,7 +573,11 @@ MainWindow::MainWindow(QWidget *parent)
             m_sidebarTabStates.remove(tabId);
         }
         
-        if (vp && m_documentManager) {
+        if (vp && vp->hasSiblingView()) {
+            // The note is open in another tab: only this view goes.
+            vp->cancelAndWaitForBackgroundThreads();
+            vp->setDocument(nullptr);
+        } else if (vp && m_documentManager) {
             Document* doc = vp->document();
             if (doc) {
                 // Phase P.4.6: Save page-0 thumbnail to NotebookLibrary before closing
@@ -646,9 +650,7 @@ MainWindow::MainWindow(QWidget *parent)
         }
 
         // Determine which TabManager owns this tab
-        TabManager* tm = (pane == SplitViewManager::Left)
-            ? m_splitViewManager->leftTabManager()
-            : m_splitViewManager->rightTabManager();
+        TabManager* tm = m_splitViewManager->tabManager(pane);
         if (!tm) return;
 
         // Find the index of this viewport in its pane
@@ -657,13 +659,6 @@ MainWindow::MainWindow(QWidget *parent)
             if (tm->viewportAt(i) == vp) { index = i; break; }
         }
         if (index < 0) return;
-        
-        // Prevent closing the last tab across all panes
-        if (m_splitViewManager->totalTabCount() <= 1) {
-            QMessageBox::information(this, tr("Notice"), 
-                tr("At least one tab must remain open."));
-            return;
-        }
         
         Document* doc = vp->document();
         if (!doc) {
@@ -677,7 +672,9 @@ MainWindow::MainWindow(QWidget *parent)
         const bool needsSavePrompt = doc->modified
             || (isUsingTemp && DocumentManager::tempNoteHasWork(doc));
 
-        if (m_autoSaver->isEnabled() && !doc->bundlePath().isEmpty()) {
+        if (vp->hasSiblingView()) {
+            // The note stays open in another tab: nothing to save or ask here.
+        } else if (m_autoSaver->isEnabled() && !doc->bundlePath().isEmpty()) {
             if (!closeWithAutosave(doc)) {
                 return;
             }
@@ -750,20 +747,14 @@ MainWindow::MainWindow(QWidget *parent)
         
         tm->closeTab(index);
 
-        // If split is active and either pane is now empty, collapse back
-        // to a single-pane layout (avoids a blank left/right pane).
-        // mergePanes() moves any remaining right-pane tabs to the left and
-        // destroys the right pane, so it works for both "right empty" and
-        // "left empty" cases.
-        if (m_splitViewManager->isSplit()) {
-            TabManager* leftTm  = m_splitViewManager->leftTabManager();
-            TabManager* rightTm = m_splitViewManager->rightTabManager();
-            const bool leftEmpty  = leftTm  && leftTm->tabCount()  == 0;
-            const bool rightEmpty = rightTm && rightTm->tabCount() == 0;
-            if (leftEmpty || rightEmpty) {
-                m_splitViewManager->mergePanes();
-            }
+        // The last tab is gone: back to the home screen.
+        if (m_splitViewManager->totalTabCount() == 0) {
+            toggleLauncher();
+            return;
         }
+
+        // A pane with no tab left goes away (avoids a blank pane).
+        m_splitViewManager->collapseEmptyPanes();
     });
     // ===========================================================================
     
@@ -1102,9 +1093,10 @@ void MainWindow::setupUi() {
             return;
         }
         TabManager *tm = tabManager();
-        if (!tm || tm->tabCount() < 2) {
-            QMessageBox::information(this, tr("Two Notes Side by Side"),
-                tr("Open a second note first. Then choose this again: the note in front goes to the right side."));
+        if (!tm || tm->tabCount() == 0) return;
+        // One note only: the same note shows twice.
+        if (tm->tabCount() < 2) {
+            m_splitViewManager->openBeside(tm->currentIndex(), m_splitViewManager->activePane());
             return;
         }
         m_splitViewManager->splitTab(tm->currentIndex(), m_splitViewManager->activePane());
@@ -3081,13 +3073,10 @@ void MainWindow::connectViewportScrollSignals(DocumentViewport* viewport) {
             if (doc) {
                 doc->markModified();
                 
-                // Find which TabManager owns this viewport and mark tab modified
+                // Mark each tab of this note modified (a note can be open in two tabs)
                 m_splitViewManager->forEachTabManager([&](TabManager* tm, SplitViewManager::Pane) {
                     for (int i = 0; i < tm->tabCount(); ++i) {
-                        if (tm->viewportAt(i) == viewport) {
-                            tm->markTabModified(i, true);
-                            return;
-                        }
+                        if (tm->documentAt(i) == doc) tm->markTabModified(i, true);
                     }
                 });
             }
@@ -5308,9 +5297,7 @@ int MainWindow::tabCount() const {
 
 void MainWindow::switchToTabIndex(int index) {
     if (tabManager() && index >= 0 && index < tabManager()->tabCount()) {
-        TabBar* bar = (m_splitViewManager->activePane() == SplitViewManager::Left)
-            ? m_splitViewManager->leftTabBar()
-            : m_splitViewManager->rightTabBar();
+        TabBar* bar = m_splitViewManager->tabBar(m_splitViewManager->activePane());
         if (bar) bar->setCurrentIndex(index);
     }
 }
@@ -9743,14 +9730,13 @@ void MainWindow::saveSessionTabs()
     } else {
         settings.setValue("session/lastOpenTabs", paths);
 
+        // Tabs count from the left pane on; the active pane's front tab is the one.
         int globalActiveIndex = 0;
-        if (m_splitViewManager->activePane() == SplitViewManager::Right
-            && m_splitViewManager->rightTabManager()) {
-            globalActiveIndex = m_splitViewManager->leftTabManager()->tabCount()
-                              + m_splitViewManager->rightTabManager()->currentIndex();
-        } else if (m_splitViewManager->leftTabManager()) {
-            globalActiveIndex = m_splitViewManager->leftTabManager()->currentIndex();
-        }
+        const SplitViewManager::Pane activePane = m_splitViewManager->activePane();
+        m_splitViewManager->forEachTabManager([&](TabManager* tm, SplitViewManager::Pane pane) {
+            if (pane < activePane) globalActiveIndex += tm->tabCount();
+            else if (pane == activePane) globalActiveIndex += qMax(0, tm->currentIndex());
+        });
         settings.setValue("session/activeTabIndex", globalActiveIndex);
     }
 }
@@ -9800,11 +9786,13 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     // The mobile suspend hook still uses it, where that behavior is needed.)
     if (m_splitViewManager && m_documentManager) {
         if (m_searchEngine) m_searchEngine->cancelAndWait();
+        QVector<Document*> checked;  // A note open in two tabs asks once
         auto checkPane = [&](TabManager* tm, TabBar* bar) -> bool {
             if (!tm) return true;
             for (int i = 0; i < tm->tabCount(); ++i) {
                 Document* doc = tm->documentAt(i);
-                if (!doc) continue;
+                if (!doc || checked.contains(doc)) continue;
+                checked.append(doc);
 
                 autosavePositionOnlyChange(doc, tm->viewportAt(i));
 
@@ -9883,13 +9871,12 @@ void MainWindow::closeEvent(QCloseEvent *event) {
             return true;
         };
 
-        if (!checkPane(m_splitViewManager->leftTabManager(), m_splitViewManager->leftTabBar())) {
-            event->ignore();
-            return;
-        }
-        if (!checkPane(m_splitViewManager->rightTabManager(), m_splitViewManager->rightTabBar())) {
-            event->ignore();
-            return;
+        for (int p = 0; p < SplitViewManager::kMaxPanes; ++p) {
+            const auto pane = static_cast<SplitViewManager::Pane>(p);
+            if (!checkPane(m_splitViewManager->tabManager(pane), m_splitViewManager->tabBar(pane))) {
+                event->ignore();
+                return;
+            }
         }
     }
     // ===========================================================
@@ -10220,7 +10207,13 @@ bool MainWindow::closeDocumentById(const QString& documentId, bool discardChange
             }
         }
     });
-    
+
+    // The note can be open in more than one tab: each of them goes.
+    if (found && result) {
+        closeDocumentById(documentId, true, bundlePath);
+        m_splitViewManager->collapseEmptyPanes();
+    }
+
     return result;
 }
 
@@ -10264,9 +10257,7 @@ void MainWindow::openFileInNewTab(const QString &filePath)
                 for (int i = 0; i < tm->tabCount(); ++i) {
                     Document* existingDoc = tm->documentAt(i);
                     if (existingDoc && existingDoc->id == docId) {
-                        TabBar* bar = (pane == SplitViewManager::Left)
-                            ? m_splitViewManager->leftTabBar()
-                            : m_splitViewManager->rightTabBar();
+                        TabBar* bar = m_splitViewManager->tabBar(pane);
                         if (bar) bar->setCurrentIndex(i);
                         m_splitViewManager->setActivePane(pane);
                         // Same id, other folder that still holds its note: a copy
@@ -10406,9 +10397,7 @@ bool MainWindow::switchToDocument(const QString& bundlePath)
             if (docPath.isEmpty()) continue;
             
             if (QFileInfo(docPath).absoluteFilePath() == normalizedPath) {
-                TabBar* bar = (pane == SplitViewManager::Left)
-                    ? m_splitViewManager->leftTabBar()
-                    : m_splitViewManager->rightTabBar();
+                TabBar* bar = m_splitViewManager->tabBar(pane);
                 if (bar) bar->setCurrentIndex(i);
                 m_splitViewManager->setActivePane(pane);
 #ifdef SPEEDYNOTE_DEBUG
